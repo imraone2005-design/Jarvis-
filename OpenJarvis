@@ -1,0 +1,176 @@
+name: Build Jarvis
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/com/boss/jarvis
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.boss.jarvis'
+              compileSdk 34
+              defaultConfig { applicationId 'com.boss.jarvis'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.action.RECOGNIZE_SPEECH"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Jarvis" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/boss/jarvis/MainActivity.java <<'EOF'
+          package com.boss.jarvis;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.*;
+          import android.media.AudioManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.AlarmClock;
+          import android.provider.Settings;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.util.*;
+          import java.util.regex.*;
+
+          public class MainActivity extends Activity {
+            private TextToSpeech tts;
+            private TextView log;
+
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setGravity(Gravity.CENTER);
+              box.setPadding(48, 48, 48, 48);
+              log = new TextView(this);
+              log.setTextSize(20);
+              log.setGravity(Gravity.CENTER);
+              log.setText("At your service, Boss.");
+              Button talk = new Button(this);
+              talk.setText("TALK TO JARVIS");
+              talk.setOnClickListener(v -> listen());
+              box.addView(log);
+              box.addView(talk);
+              setContentView(box);
+              tts = new TextToSpeech(this, status -> {
+                if (status == TextToSpeech.SUCCESS) {
+                  tts.setLanguage(Locale.UK);
+                  tts.setPitch(0.85f);
+                  tts.setSpeechRate(0.92f);
+                }
+              });
+            }
+
+            @Override protected void onDestroy() { tts.shutdown(); super.onDestroy(); }
+
+            private void listen() {
+              tts.stop();
+              Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+              i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+              try { startActivityForResult(i, 1); }
+              catch (ActivityNotFoundException e) { say("Voice recognition is not available, Boss."); }
+            }
+
+            @Override protected void onActivityResult(int req, int result, Intent data) {
+              if (req != 1 || result != RESULT_OK || data == null) return;
+              ArrayList<String> words = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+              if (words == null || words.isEmpty()) return;
+              try { run(words.get(0).toLowerCase(Locale.ROOT).trim()); }
+              catch (Exception e) { say("I'm afraid that didn't work, Boss."); }
+            }
+
+            private void say(String text) {
+              log.setText(text);
+              tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis");
+            }
+
+            private void run(String c) throws Exception {
+              Matcher m;
+              if (c.contains("torch") || c.contains("flashlight")) {
+                boolean on = !c.contains("off");
+                CameraManager cm = (CameraManager) getSystemService(CAMERA_SERVICE);
+                for (String id : cm.getCameraIdList()) {
+                  if (Boolean.TRUE.equals(cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                    cm.setTorchMode(id, on);
+                    say(on ? "Torch on, Boss." : "Torch off, Boss.");
+                    return;
+                  }
+                }
+                say("I found no torch, Boss.");
+              } else if (c.contains("volume")) {
+                AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                int dir = c.contains("down") || c.contains("lower") ? AudioManager.ADJUST_LOWER : AudioManager.ADJUST_RAISE;
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI);
+                say("Volume adjusted, Boss.");
+              } else if (c.contains("timer")) {
+                m = Pattern.compile("(\\d+)\\s*(second|minute|hour)").matcher(c);
+                if (!m.find()) { say("For how long, Boss? Say, timer for 5 minutes."); return; }
+                int n = Integer.parseInt(m.group(1));
+                int secs = m.group(2).equals("hour") ? n * 3600 : m.group(2).equals("minute") ? n * 60 : n;
+                say("Starting your timer, Boss.");
+                startActivity(new Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, secs).putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+              } else if (c.contains("alarm")) {
+                m = Pattern.compile("(\\d{1,2})[: ]?(\\d{2})?\\s*([ap])\\.?\\s?m").matcher(c);
+                if (!m.find()) { say("What time, Boss? Say, alarm for 7 30 a m."); return; }
+                int h = Integer.parseInt(m.group(1)) % 12 + (m.group(3).equals("p") ? 12 : 0);
+                int min = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+                say("Setting your alarm, Boss.");
+                startActivity(new Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, min));
+              } else if (c.startsWith("call ") || c.startsWith("dial ")) {
+                String n = c.substring(5).replaceAll("[^0-9+]", "");
+                if (n.isEmpty()) { say("Please say the number, Boss."); return; }
+                say("The number is ready, Boss. Press call.");
+                startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + n)));
+              } else if (c.contains("wifi") || c.contains("wi-fi")) {
+                say("Opening Wi-Fi settings, Boss.");
+                startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+              } else if (c.startsWith("open ")) {
+                open(c.substring(5).replace(" ", ""));
+              } else {
+                say("I don't know that one yet, Boss.");
+              }
+            }
+
+            private void open(String wanted) {
+              Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              ResolveInfo best = null;
+              for (ResolveInfo r : getPackageManager().queryIntentActivities(main, 0)) {
+                String name = r.loadLabel(getPackageManager()).toString().toLowerCase(Locale.ROOT).replace(" ", "");
+                if (name.equals(wanted)) { best = r; break; }
+                if (best == null && name.contains(wanted)) best = r;
+              }
+              if (best == null) { say("I couldn't find that app, Boss."); return; }
+              say("Right away, Boss.");
+              startActivity(getPackageManager().getLaunchIntentForPackage(best.activityInfo.packageName));
+            }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: jarvis-apk, path: app/build/outputs/apk/debug/app-debug.apk }
